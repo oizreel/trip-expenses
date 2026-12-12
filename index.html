@@ -120,16 +120,29 @@ textarea.inp{min-height:110px;direction:ltr;font-size:12px}
 .mainpick{display:flex;flex-direction:column;align-items:center;font-size:10px;color:var(--mute);flex:none}
 .mainpick input{accent-color:var(--pri);margin:0 0 2px}
 .curseg{flex-wrap:wrap}.curseg button{flex:1 0 28%}
+.login{min-height:100vh;margin-bottom:-110px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:30px 24px;background:linear-gradient(170deg,#0b3b38,#0f766e);color:#fff}
+.login .logo{width:96px;height:96px;border-radius:26px;background:linear-gradient(135deg,#14b8a6,#0f766e);display:grid;place-items:center;font-size:54px;box-shadow:0 14px 34px rgba(0,0,0,.3),0 0 0 1px rgba(255,255,255,.2) inset;margin-bottom:22px}
+.login h1{margin:0 0 10px;font-size:30px;font-weight:800}
+.login p{margin:0;opacity:.9;line-height:1.6;max-width:340px}
+.login .small{color:#ccfbf1}
+.gbtn{margin-top:30px;display:flex;align-items:center;gap:12px;background:#fff;color:#1f2937;font-weight:700;font-size:17px;padding:14px 26px;border-radius:14px;box-shadow:0 6px 18px rgba(0,0,0,.25)}
+.lerr{margin-top:16px;background:#fee2e2;color:#991b1b;border-radius:12px;padding:10px 14px;font-size:14px;max-width:360px}
 </style>
 </head>
 <body>
 <div id="root"></div>
+<script src="/config.js"></script>
 <script id="app">
 (function(){
 "use strict";
 var CACHE_KEY="trip-exp3-data", PREF_KEY="trip-exp3-prefs", OUTBOX_KEY="trip-exp3-outbox";
 /* LOCAL: no Claude runtime (e.g. hosted on Vercel) -> data lives in this browser only */
-var LOCAL=(function(){try{return window.self===window.top}catch(e){return false}})();
+var IN_CLAUDE=(function(){try{return window.self!==window.top}catch(e){return true}})();
+var FBCFG=(function(){var c=window.FIREBASE_CONFIG;return (c&&c.apiKey&&c.projectId&&!/PASTE|הדביקו/.test(c.apiKey))?c:null})();
+/* FBMODE: Google login + Firestore, data per user. LOCAL: no backend configured -> this browser only */
+var FBMODE=!IN_CLAUDE&&!!FBCFG;
+var LOCAL=!IN_CLAUDE&&!FBMODE;
+var AUTH=null,FBA=null,UNSUBS=[];
 var PALETTE=["#0f766e","#2563eb","#d97706","#db2777","#7c3aed","#059669","#dc2626","#0891b2","#65a30d","#9333ea","#ea580c","#475569"];
 var CURRENCIES={THB:"฿",USD:"$",ILS:"₪",EUR:"€",GBP:"£",JPY:"¥",VND:"₫",INR:"₹",IDR:"Rp",PHP:"₱",MYR:"RM",SGD:"S$",KRW:"₩",CNY:"¥",TRY:"₺",GEL:"₾",AED:"د.إ",CZK:"Kč",HUF:"Ft",PLN:"zł",CHF:"CHF",AUD:"A$",CAD:"C$",MXN:"$",BRL:"R$",EGP:"E£",JOD:"JD",LKR:"Rs",NPR:"Rs"};
 var DEFAULT_CATS=[
@@ -155,7 +168,7 @@ function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
 function clone(o){return JSON.parse(JSON.stringify(o))}
 
 /* ---------- state ---------- */
-var cache=lsGet(CACHE_KEY,null);
+var cache=FBMODE?null:lsGet(CACHE_KEY,null);
 var S={trips:(cache&&cache.trips)||[],expenses:(cache&&cache.expenses)||[],categories:(cache&&cache.categories)||DEFAULT_CATS.slice()};
 var P=lsGet(PREF_KEY,{});
 var OUTBOX=lsGet(OUTBOX_KEY,[]);
@@ -165,7 +178,8 @@ var got={trips:false,expenses:false,settings:false};
 var settingsExists=false;
 
 function savePrefs(){lsSet(PREF_KEY,P)}
-function saveCache(){lsSet(CACHE_KEY,S)}
+function cacheKey(){return CACHE_KEY+(FBMODE&&ME?":"+ME:"")}
+function saveCache(){if(FBMODE&&!ME)return;lsSet(cacheKey(),S)}
 function activeTrips(){return S.trips.filter(function(x){return !x.archived}).sort(function(a,b){return (a.createdAt||0)-(b.createdAt||0)})}
 function trip(){var list=activeTrips();var t=list.find(function(x){return x.id===P.activeTripId});if(!t&&list.length){t=list[list.length-1]}return t||null}
 function tripExpenses(t){return S.expenses.filter(function(e){return e.tripId===t.id})}
@@ -186,6 +200,7 @@ function applyLocal(op){
 function write(op){
   applyLocal(op);saveCache();render();
   if(LOCAL)return;
+  if(FBMODE){if(DB){var r=DB.doc(op.path);(op.op==="delete"?r.delete():r.set(op.data)).catch(fbWriteErr)}return}
   if(DB){send(op).catch(function(){queue(op)})}else queue(op);
 }
 function send(op){
@@ -219,6 +234,7 @@ async function afterFirstLoad(){
 var loadTimer=null;
 async function initDb(){
   if(LOCAL){ui.conn="local";render();return}
+  if(FBMODE){initFirebase();return}
   for(var i=0;i<60&&!(window.claude&&window.claude.use);i++){await new Promise(function(r){setTimeout(r,200)})}
   if(!(window.claude&&window.claude.use)){goLocal();return}
   try{USER=await window.claude.use("user")}catch(e){}
@@ -226,21 +242,80 @@ async function initDb(){
     try{var cw=await USER.can("data.write");if(cw===false)ui.readOnly=true}catch(e){}}
   try{DB=await window.claude.use("db")}catch(e){DB=null}
   if(!DB){goLocal();return}
+  subscribe();
+}
+function subscribe(){
   loadTimer=setTimeout(function(){if(!(got.trips&&got.expenses)){ui.conn="slow";render()}},10000);
   function err(e){ui.conn="error";render()}
-  DB.collection("trips").onSnapshot(function(snap){
+  UNSUBS.push(DB.collection("trips").onSnapshot(function(snap){
     S.trips=snap.docs.map(function(d){return Object.assign({id:d.id},d.data())});
     if(!snap.metadata.fromCache){got.trips=true;doneLoading()}onData();
-  },err);
-  DB.collection("expenses").onSnapshot(function(snap){
+  },err));
+  UNSUBS.push(DB.collection("expenses").onSnapshot(function(snap){
     S.expenses=snap.docs.map(function(d){return Object.assign({id:d.id},d.data())});
     if(!snap.metadata.fromCache){got.expenses=true;doneLoading()}onData();
-  },err);
-  DB.doc("meta/settings").onSnapshot(function(d){
+  },err));
+  UNSUBS.push(DB.doc("meta/settings").onSnapshot(function(d){
     settingsExists=d.exists;
     S.categories=(d.exists&&d.data().categories&&d.data().categories.length)?d.data().categories.slice():DEFAULT_CATS.slice();
     if(!d.metadata.fromCache)got.settings=true;onData();
-  },err);
+  },err));
+}
+
+/* ---------- Firebase (Google login + Firestore) ---------- */
+function fbAdapter(api,fs,uid){
+  var base="users/"+uid+"/";
+  function meta(m){return {fromCache:!!(m&&m.fromCache),hasPendingWrites:!!(m&&m.hasPendingWrites)}}
+  return {
+    doc:function(path){var ref=api.doc(fs,base+path);return {
+      set:function(d){return api.setDoc(ref,d)},
+      delete:function(){return api.deleteDoc(ref)},
+      onSnapshot:function(next,err){return api.onSnapshot(ref,{includeMetadataChanges:true},function(sn){next({id:sn.id,exists:sn.exists(),data:function(){return sn.data()},metadata:meta(sn.metadata)})},err)}}},
+    collection:function(path){var ref=api.collection(fs,base+path);return {
+      onSnapshot:function(next,err){return api.onSnapshot(ref,{includeMetadataChanges:true},function(q){next({docs:q.docs.map(function(d){return {id:d.id,exists:true,data:function(){return d.data()},metadata:meta(d.metadata)}}),metadata:meta(q.metadata)})},err)}}}
+  };
+}
+function fbWriteErr(e){var c=(e&&e.code)||"";if(/permission-denied/.test(c))toast("אין הרשאה לשמור. בדקו את חוקי Firestore");else if(/resource-exhausted|quota/.test(c))toast("הגעתם למכסת השימוש היומית");else toast("השמירה נכשלה, נסו שוב")}
+function unsubAll(){UNSUBS.forEach(function(u){try{u()}catch(e){}});UNSUBS=[];clearTimeout(loadTimer)}
+async function initFirebase(){
+  ui.conn="auth";render();
+  var B="https://www.gstatic.com/firebasejs/11.0.2/",F;
+  try{F=window.__FB_TEST||{app:await import(B+"firebase-app.js"),auth:await import(B+"firebase-auth.js"),fs:await import(B+"firebase-firestore.js")}}
+  catch(e){ui.conn="fbfail";render();return}
+  var app=F.app.initializeApp(FBCFG);FBA=F.auth;AUTH=F.auth.getAuth(app);
+  var fs;try{fs=F.fs.initializeFirestore(app,{localCache:F.fs.persistentLocalCache({tabManager:F.fs.persistentMultipleTabManager()})})}catch(e){fs=F.fs.getFirestore(app)}
+  try{F.auth.getRedirectResult(AUTH).catch(function(e){ui.loginErr=authMsg(e&&e.code);render()})}catch(e){}
+  F.auth.onAuthStateChanged(AUTH,function(u){
+    unsubAll();
+    if(!u){ME=null;DB=null;ui.authUser=null;S={trips:[],expenses:[],categories:DEFAULT_CATS.slice()};ui.conn="signedout";ui.view="list";render();return}
+    ME=u.uid;ui.authUser={name:u.displayName||"",email:u.email||""};ui.loginErr="";
+    var c=lsGet(cacheKey(),null);
+    S={trips:(c&&c.trips)||[],expenses:(c&&c.expenses)||[],categories:(c&&c.categories)||DEFAULT_CATS.slice()};
+    DB=fbAdapter(F.fs,fs,u.uid);got={trips:false,expenses:false,settings:false};firstDone=false;
+    ui.conn=c?"ok":"loading";render();subscribe();
+  });
+}
+function authMsg(c){c=c||"";
+  if(/unauthorized-domain/.test(c))return "הכתובת של האתר לא מאושרת ב-Firebase. צריך להוסיף אותה ב-Authentication ← Settings ← Authorized domains.";
+  if(/operation-not-allowed/.test(c))return "התחברות עם Google לא הופעלה ב-Firebase (Authentication ← Sign-in method).";
+  if(/network/.test(c))return "אין חיבור לאינטרנט. נסו שוב.";
+  return c?"ההתחברות נכשלה ("+c+")":"";
+}
+async function signIn(){
+  if(!AUTH)return;var p=new FBA.GoogleAuthProvider();p.setCustomParameters({prompt:"select_account"});
+  try{await FBA.signInWithPopup(AUTH,p)}
+  catch(e){var c=(e&&e.code)||"";
+    if(/popup-closed-by-user|cancelled-popup-request/.test(c))return;
+    if(/popup-blocked|operation-not-supported-in-this-environment|web-storage-unsupported/.test(c)){try{await FBA.signInWithRedirect(AUTH,p);return}catch(e2){c=(e2&&e2.code)||c}}
+    ui.loginErr=authMsg(c);render()}
+}
+function signOutNow(){if(FBA&&AUTH)FBA.signOut(AUTH)}
+function loginHtml(){
+  var busy=ui.conn==="auth";
+  return '<div class="login"><div class="logo">✈️</div><h1>הוצאות בנסיעות</h1><p>כל ההוצאות של הטיול במקום אחד.<br>מתחברים עם Google, והנתונים שמורים בחשבון שלכם ופתוחים מכל מכשיר.</p>'+
+   (busy?'<div class="small" style="margin-top:22px">טוען…</div>':'<button class="gbtn" data-act="signIn"><svg width="22" height="22" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>התחברות עם Google</button>')+
+   (ui.loginErr?'<div class="lerr">'+esc(ui.loginErr)+'</div>':'')+
+   '<div class="small" style="margin-top:26px">🔒 כל משתמש רואה רק את הנתונים שלו</div></div>';
 }
 function goLocal(){LOCAL=true;OUTBOX=[];ui.conn="local";render()}
 function doneLoading(){if(got.trips&&got.expenses){clearTimeout(loadTimer);ui.conn="ok";flush()}}
@@ -249,7 +324,7 @@ function syncHtml(){
   var m;
   if(ui.readOnly)m=["local","צפייה בלבד"];
   else if(OUTBOX.length)m=["saving",OUTBOX.length+" ממתינים לסנכרון"];
-  else m={ok:["","מסונכרן"],loading:["saving","מתחבר…"],slow:["err","אין חיבור, מוצג מידע שמור"],offline:["local","לא מקוון"],local:["","נשמר במכשיר הזה"],error:["err","שגיאת חיבור"]}[ui.conn]||["local",""];
+  else m={ok:["","מסונכרן"],loading:["saving","מתחבר…"],slow:["err",FBMODE?"אין חיבור. יסונכרן כשיחזור":"אין חיבור, מוצג מידע שמור"],offline:["local","לא מקוון"],local:["","נשמר במכשיר הזה"],auth:["saving","מתחבר…"],fbfail:["err","שגיאת טעינה"],error:["err","שגיאת חיבור"]}[ui.conn]||["local",""];
   return '<span class="dot '+m[0]+'"></span>'+m[1];
 }
 async function loadNames(){
@@ -313,6 +388,7 @@ function stats(t){
 /* ---------- render ---------- */
 var root=document.getElementById("root");
 function render(){
+  if(FBMODE&&!ME){root.innerHTML=loginHtml();return}
   if(document.activeElement&&document.activeElement.closest&&document.activeElement.closest("#root")&&ui.view==="set"&&/INPUT|SELECT/.test(document.activeElement.tagName)){setConn();return}
   var t=trip();
   var h='<div class="top"><div class="toprow"><div class="brand">✈️ הוצאות בנסיעות</div><div class="sync" id="sync">'+syncHtml()+'</div></div><div class="tabs">';
@@ -396,8 +472,9 @@ function setHtml(t){
   S.categories.forEach(function(c){h+='<div class="catrow"><span style="font-size:20px">'+c.icon+'</span><span style="flex:1">'+esc(c.name)+'</span>'+(c.id==="other"||ui.readOnly?"":'<button class="x" data-act="delCat" data-id="'+esc(c.id)+'">מחק</button>')+'</div>'});
   if(!ui.readOnly)h+='<div class="row" style="margin-top:10px;gap:6px"><input class="inp" id="c_icon" placeholder="🙂" style="width:62px;text-align:center"><input class="inp" id="c_name" placeholder="שם קטגוריה חדשה"><button class="btn" data-act="addCat">הוסף</button></div>';
   h+='</div>';
+  if(FBMODE)h+='<div class="card"><h3>החשבון שלי</h3><div class="small">מחובר/ת כ: <b dir="ltr">'+esc((ui.authUser&&ui.authUser.email)||"")+'</b><br>הנתונים נשמרים בחשבון שלך ומסונכרנים בין כל המכשירים שלך. אף משתמש אחר לא רואה אותם.</div><button class="btn ghost block" style="margin-top:10px" data-act="signOut">התנתקות</button></div>';else
   h+=LOCAL?'<div class="card"><h3>איפה הנתונים?</h3><div class="small">הנתונים נשמרים בדפדפן במכשיר הזה בלבד. כדאי ללחוץ מדי פעם על ״גיבוי מלא״ ולשמור את הקובץ.</div></div>':'<div class="card"><h3>שיתוף</h3><div class="small">כדי שעוד מישהו יוכל לרשום הוצאות: בעמוד של האפליקציה ב-claude.ai לחצו על ״שתף״ והזמינו אותו במייל עם הרשאת עריכה. כל מה שאחד רושם מופיע אצל השני תוך שניות.</div></div>';
-  h+='<div class="card"><h3>גיבוי</h3><div class="btns"><button class="btn ghost" data-act="csv">📄 CSV של הנסיעה</button><button class="btn ghost" data-act="backup">💾 גיבוי מלא</button>'+(ui.readOnly?'':(LOCAL?'<label class="btn ghost" style="text-align:center">♻️ שחזור<input type="file" id="restoreFile" accept=".json,application/json" style="display:none"></label>':'<button class="btn ghost" data-act="restore">♻️ שחזור מגיבוי</button>'))+'</div></div>';
+  h+='<div class="card"><h3>גיבוי</h3><div class="btns"><button class="btn ghost" data-act="csv">📄 CSV של הנסיעה</button><button class="btn ghost" data-act="backup">💾 גיבוי מלא</button>'+(ui.readOnly?'':(!IN_CLAUDE?'<label class="btn ghost" style="text-align:center">♻️ שחזור<input type="file" id="restoreFile" accept=".json,application/json" style="display:none"></label>':'<button class="btn ghost" data-act="restore">♻️ שחזור מגיבוי</button>'))+'</div></div>';
   if(!ui.readOnly)h+='<div class="card"><h3>ניהול</h3><div class="btns"><button class="btn ghost" data-act="archive">🗄️ העבר לארכיון</button><button class="btn danger" data-act="delTrip">🗑️ מחק נסיעה</button></div>'+archivedHtml()+'</div>';
   return h;
 }
@@ -515,7 +592,7 @@ function textBox(title,text,editable,onOk){
 function copyText(s){try{navigator.clipboard.writeText(s).then(function(){toast("הועתק ✓")},function(){selectTb()})}catch(e){selectTb()}}
 function selectTb(){var tb=document.getElementById("tb");if(tb){tb.select();toast("סמן והעתק ידנית")}}
 async function offerFile(filename,data,title){
-  if(LOCAL){try{var bl=new Blob([data],{type:/\.csv$/.test(filename)?"text/csv;charset=utf-8":"application/json"});var u=URL.createObjectURL(bl);var a=document.createElement("a");a.href=u;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},4000);return}catch(e){}}
+  if(!IN_CLAUDE){try{var bl=new Blob([data],{type:/\.csv$/.test(filename)?"text/csv;charset=utf-8":"application/json"});var u=URL.createObjectURL(bl);var a=document.createElement("a");a.href=u;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},4000);return}catch(e){}}
   var dl=null;try{if(window.claude&&window.claude.use)dl=await window.claude.use("downloads")}catch(e){}
   if(dl){try{await dl.save({filename:filename,data:data});return}catch(e){if(e&&/declin|cancel|abort/i.test(String(e.code||e.message||"")))return}}
   textBox(title,data,false);
@@ -558,6 +635,8 @@ document.addEventListener("click",function(ev){
   switch(act){
     case "tab":P.activeTripId=id;savePrefs();ui.filter="all";ui.view="list";render();break;
     case "newTrip":promptTrip();break;
+    case "signIn":signIn();break;
+    case "signOut":confirmBox("להתנתק מהחשבון?","התנתקות",signOutNow);break;
     case "view":if(document.activeElement)document.activeElement.blur();ui.view=v;render();break;
     case "filter":ui.filter=id;render();break;
     case "add":openExpense(null);break;
